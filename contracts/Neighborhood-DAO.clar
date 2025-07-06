@@ -8,6 +8,11 @@
 (define-constant ERR_NOT_MEMBER (err u106))
 (define-constant ERR_ALREADY_MEMBER (err u107))
 (define-constant ERR_INVALID_AMOUNT (err u108))
+(define-constant POINTS_CREATE_PROPOSAL u10)
+(define-constant POINTS_VOTE u5)
+(define-constant POINTS_CONTRIBUTE u1)
+(define-constant REPUTATION_THRESHOLD_SENIOR u100)
+(define-constant REPUTATION_THRESHOLD_VETERAN u500)
 
 (define-data-var proposal-counter uint u0)
 (define-data-var treasury-balance uint u0)
@@ -189,6 +194,117 @@
         (some {
             is-member: true,
             voting-power: (get-member-voting-power user)
+        })
+        none
+    )
+)
+
+
+
+(define-map member-reputation principal uint)
+(define-map member-reputation-level principal (string-ascii 20))
+(define-map reputation-history principal (list 50 {action: (string-ascii 20), points: uint, block-height: uint}))
+
+(define-read-only (get-member-reputation (user principal))
+    (default-to u0 (map-get? member-reputation user))
+)
+
+(define-read-only (get-member-reputation-level (user principal))
+    (default-to "rookie" (map-get? member-reputation-level user))
+)
+
+(define-read-only (get-reputation-history (user principal))
+    (default-to (list) (map-get? reputation-history user))
+)
+
+(define-read-only (calculate-reputation-level (points uint))
+    (if (>= points REPUTATION_THRESHOLD_VETERAN)
+        "veteran"
+        (if (>= points REPUTATION_THRESHOLD_SENIOR)
+            "senior"
+            "rookie"
+        )
+    )
+)
+
+(define-read-only (can-create-special-proposal (user principal))
+    (let ((level (get-member-reputation-level user)))
+        (or (is-eq level "senior") (is-eq level "veteran"))
+    )
+)
+
+(define-private (update-reputation (user principal) (action (string-ascii 20)) (points uint))
+    (let (
+        (current-reputation (get-member-reputation user))
+        (new-reputation (+ current-reputation points))
+        (new-level (calculate-reputation-level new-reputation))
+        (current-history (get-reputation-history user))
+        (new-entry {action: action, points: points, block-height: stacks-block-height})
+    )
+        (map-set member-reputation user new-reputation)
+        (map-set member-reputation-level user new-level)
+        (map-set reputation-history user (unwrap-panic (as-max-len? (append current-history new-entry) u50)))
+        (ok true)
+    )
+)
+
+(define-private (award-reputation-for-proposal (user principal))
+    (update-reputation user "create-proposal" POINTS_CREATE_PROPOSAL)
+)
+
+(define-private (award-reputation-for-vote (user principal))
+    (update-reputation user "vote" POINTS_VOTE)
+)
+
+(define-private (award-reputation-for-contribution (user principal) (amount uint))
+    (let ((points (/ amount u1000000)))
+        (update-reputation user "contribute" points)
+    )
+)
+
+(define-public (create-proposal-with-reputation (title (string-ascii 100)) (description (string-ascii 500)) (amount uint) (recipient (optional principal)) (proposal-type (string-ascii 20)))
+    (match (create-proposal title description amount recipient proposal-type)
+        success (begin
+            (let ((rep-result (award-reputation-for-proposal tx-sender)))
+                (ok success)
+            )
+        )
+        error (err error)
+    )
+)
+
+(define-public (vote-with-reputation (proposal-id uint) (vote-for bool))
+    (let ((result (vote-on-proposal proposal-id vote-for)))
+        (if (is-ok result)
+            (begin
+                (unwrap-panic (award-reputation-for-vote tx-sender))
+                result
+            )
+            result
+        )
+    )
+)
+
+(define-public (contribute-with-reputation (amount uint))
+    (let ((result (contribute-to-treasury amount)))
+        (if (is-ok result)
+            (begin
+                (unwrap-panic (award-reputation-for-contribution tx-sender amount))
+                result
+            )
+            result
+        )
+    )
+)
+
+(define-read-only (get-member-full-profile (user principal))
+    (if (is-member user)
+        (some {
+            is-member: true,
+            voting-power: (get-member-voting-power user),
+            reputation: (get-member-reputation user),
+            reputation-level: (get-member-reputation-level user),
+            can-create-special-proposal: (can-create-special-proposal user)
         })
         none
     )
