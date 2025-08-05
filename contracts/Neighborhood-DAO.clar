@@ -14,6 +14,14 @@
 (define-constant REPUTATION_THRESHOLD_SENIOR u100)
 (define-constant REPUTATION_THRESHOLD_VETERAN u500)
 
+(define-constant ERR_EVENT_NOT_FOUND (err u200))
+(define-constant ERR_EVENT_FULL (err u201))
+(define-constant ERR_ALREADY_RSVP (err u202))
+(define-constant ERR_NOT_RSVP (err u203))
+(define-constant ERR_EVENT_PASSED (err u204))
+
+(define-data-var event-counter uint u0)
+
 (define-data-var proposal-counter uint u0)
 (define-data-var treasury-balance uint u0)
 (define-data-var voting-period uint u144)
@@ -307,5 +315,98 @@
             can-create-special-proposal: (can-create-special-proposal user)
         })
         none
+    )
+)
+
+
+
+(define-map events uint {
+    id: uint,
+    title: (string-ascii 100),
+    description: (string-ascii 300),
+    organizer: principal,
+    event-date: uint,
+    max-attendees: uint,
+    current-attendees: uint,
+    created-at: uint
+})
+
+(define-map event-rsvps {event-id: uint, attendee: principal} bool)
+(define-map member-events principal (list 20 uint))
+
+(define-read-only (get-event (event-id uint))
+    (map-get? events event-id)
+)
+
+(define-read-only (get-event-count)
+    (var-get event-counter)
+)
+
+(define-read-only (has-rsvp (event-id uint) (attendee principal))
+    (is-some (map-get? event-rsvps {event-id: event-id, attendee: attendee}))
+)
+
+(define-read-only (get-member-events (member principal))
+    (default-to (list) (map-get? member-events member))
+)
+
+(define-public (create-event (title (string-ascii 100)) (description (string-ascii 300)) (event-date uint) (max-attendees uint))
+    (let (
+        (event-id (+ (var-get event-counter) u1))
+        (organizer tx-sender)
+    )
+        (asserts! (is-member organizer) ERR_NOT_MEMBER)
+        (asserts! (> event-date stacks-block-height) ERR_EVENT_PASSED)
+        (asserts! (> max-attendees u0) ERR_INVALID_AMOUNT)
+        
+        (map-set events event-id {
+            id: event-id,
+            title: title,
+            description: description,
+            organizer: organizer,
+            event-date: event-date,
+            max-attendees: max-attendees,
+            current-attendees: u0,
+            created-at: stacks-block-height
+        })
+        
+        (var-set event-counter event-id)
+        (ok event-id)
+    )
+)
+
+(define-public (rsvp-event (event-id uint))
+    (let (
+        (event (unwrap! (map-get? events event-id) ERR_EVENT_NOT_FOUND))
+        (attendee tx-sender)
+    )
+        (asserts! (is-member attendee) ERR_NOT_MEMBER)
+        (asserts! (not (has-rsvp event-id attendee)) ERR_ALREADY_RSVP)
+        (asserts! (< (get current-attendees event) (get max-attendees event)) ERR_EVENT_FULL)
+        (asserts! (> (get event-date event) stacks-block-height) ERR_EVENT_PASSED)
+        
+        (map-set event-rsvps {event-id: event-id, attendee: attendee} true)
+        (map-set events event-id (merge event {current-attendees: (+ (get current-attendees event) u1)}))
+        
+        (let ((current-events (get-member-events attendee)))
+            (map-set member-events attendee (unwrap-panic (as-max-len? (append current-events event-id) u20)))
+        )
+        
+        (ok true)
+    )
+)
+
+(define-public (cancel-rsvp (event-id uint))
+    (let (
+        (event (unwrap! (map-get? events event-id) ERR_EVENT_NOT_FOUND))
+        (attendee tx-sender)
+    )
+        (asserts! (has-rsvp event-id attendee) ERR_NOT_RSVP)
+        (asserts! (> (get event-date event) stacks-block-height) ERR_EVENT_PASSED)
+        
+        (map-delete event-rsvps {event-id: event-id, attendee: attendee})
+        (map-set events event-id (merge event {current-attendees: (- (get current-attendees event) u1)}))
+        
+        (ok true)
     )
 )
