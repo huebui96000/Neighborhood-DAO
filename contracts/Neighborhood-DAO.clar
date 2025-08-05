@@ -1,0 +1,412 @@
+(define-constant CONTRACT_OWNER tx-sender)
+(define-constant ERR_NOT_AUTHORIZED (err u100))
+(define-constant ERR_ALREADY_VOTED (err u101))
+(define-constant ERR_PROPOSAL_NOT_FOUND (err u102))
+(define-constant ERR_VOTING_ENDED (err u103))
+(define-constant ERR_VOTING_ACTIVE (err u104))
+(define-constant ERR_INSUFFICIENT_BALANCE (err u105))
+(define-constant ERR_NOT_MEMBER (err u106))
+(define-constant ERR_ALREADY_MEMBER (err u107))
+(define-constant ERR_INVALID_AMOUNT (err u108))
+(define-constant POINTS_CREATE_PROPOSAL u10)
+(define-constant POINTS_VOTE u5)
+(define-constant POINTS_CONTRIBUTE u1)
+(define-constant REPUTATION_THRESHOLD_SENIOR u100)
+(define-constant REPUTATION_THRESHOLD_VETERAN u500)
+
+(define-constant ERR_EVENT_NOT_FOUND (err u200))
+(define-constant ERR_EVENT_FULL (err u201))
+(define-constant ERR_ALREADY_RSVP (err u202))
+(define-constant ERR_NOT_RSVP (err u203))
+(define-constant ERR_EVENT_PASSED (err u204))
+
+(define-data-var event-counter uint u0)
+
+(define-data-var proposal-counter uint u0)
+(define-data-var treasury-balance uint u0)
+(define-data-var voting-period uint u144)
+
+(define-map members principal bool)
+(define-map member-voting-power principal uint)
+(define-map proposals uint {
+    id: uint,
+    title: (string-ascii 100),
+    description: (string-ascii 500),
+    proposer: principal,
+    amount: uint,
+    recipient: (optional principal),
+    votes-for: uint,
+    votes-against: uint,
+    start-block: uint,
+    end-block: uint,
+    executed: bool,
+    proposal-type: (string-ascii 20)
+})
+(define-map votes {proposal-id: uint, voter: principal} bool)
+
+(define-read-only (is-member (user principal))
+    (default-to false (map-get? members user))
+)
+
+(define-read-only (get-member-voting-power (user principal))
+    (default-to u0 (map-get? member-voting-power user))
+)
+
+(define-read-only (get-proposal (proposal-id uint))
+    (map-get? proposals proposal-id)
+)
+
+(define-read-only (get-treasury-balance)
+    (var-get treasury-balance)
+)
+
+(define-read-only (get-proposal-count)
+    (var-get proposal-counter)
+)
+
+(define-read-only (has-voted (proposal-id uint) (voter principal))
+    (is-some (map-get? votes {proposal-id: proposal-id, voter: voter}))
+)
+
+(define-read-only (get-voting-period)
+    (var-get voting-period)
+)
+
+(define-public (join-dao)
+    (let ((caller tx-sender))
+        (asserts! (not (is-member caller)) ERR_ALREADY_MEMBER)
+        (map-set members caller true)
+        (map-set member-voting-power caller u1)
+        (ok true)
+    )
+)
+
+(define-public (contribute-to-treasury (amount uint))
+    (let ((caller tx-sender))
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (is-member caller) ERR_NOT_MEMBER)
+        (try! (stx-transfer? amount caller (as-contract tx-sender)))
+        (var-set treasury-balance (+ (var-get treasury-balance) amount))
+        (map-set member-voting-power caller (+ (get-member-voting-power caller) (/ amount u1000000)))
+        (ok true)
+    )
+)
+
+(define-public (create-proposal (title (string-ascii 100)) (description (string-ascii 500)) (amount uint) (recipient (optional principal)) (proposal-type (string-ascii 20)))
+    (let (
+        (proposal-id (+ (var-get proposal-counter) u1))
+        (start-block stacks-block-height)
+        (end-block (+ stacks-block-height (var-get voting-period)))
+    )
+        (asserts! (is-member tx-sender) ERR_NOT_MEMBER)
+        (map-set proposals proposal-id {
+            id: proposal-id,
+            title: title,
+            description: description,
+            proposer: tx-sender,
+            amount: amount,
+            recipient: recipient,
+            votes-for: u0,
+            votes-against: u0,
+            start-block: start-block,
+            end-block: end-block,
+            executed: false,
+            proposal-type: proposal-type
+        })
+        (var-set proposal-counter proposal-id)
+        (ok proposal-id)
+    )
+)
+
+(define-public (vote-on-proposal (proposal-id uint) (vote-for bool))
+    (let (
+        (proposal (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+        (voter tx-sender)
+        (voting-power (get-member-voting-power voter))
+        (current-block stacks-block-height)
+    )
+        (asserts! (is-member voter) ERR_NOT_MEMBER)
+        (asserts! (not (has-voted proposal-id voter)) ERR_ALREADY_VOTED)
+        (asserts! (<= current-block (get end-block proposal)) ERR_VOTING_ENDED)
+        (asserts! (>= current-block (get start-block proposal)) ERR_VOTING_ENDED)
+        
+        (map-set votes {proposal-id: proposal-id, voter: voter} vote-for)
+        
+        (if vote-for
+            (map-set proposals proposal-id (merge proposal {votes-for: (+ (get votes-for proposal) voting-power)}))
+            (map-set proposals proposal-id (merge proposal {votes-against: (+ (get votes-against proposal) voting-power)}))
+        )
+        (ok true)
+    )
+)
+
+(define-public (execute-proposal (proposal-id uint))
+    (let (
+        (proposal (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+        (current-block stacks-block-height)
+    )
+        (asserts! (> current-block (get end-block proposal)) ERR_VOTING_ACTIVE)
+        (asserts! (not (get executed proposal)) ERR_VOTING_ACTIVE)
+        (asserts! (> (get votes-for proposal) (get votes-against proposal)) ERR_NOT_AUTHORIZED)
+        
+        (if (is-eq (get proposal-type proposal) "payment")
+            (begin
+                (asserts! (>= (var-get treasury-balance) (get amount proposal)) ERR_INSUFFICIENT_BALANCE)
+                (asserts! (is-some (get recipient proposal)) ERR_NOT_AUTHORIZED)
+                (try! (as-contract (stx-transfer? (get amount proposal) tx-sender (unwrap-panic (get recipient proposal)))))
+                (var-set treasury-balance (- (var-get treasury-balance) (get amount proposal)))
+            )
+            true
+        )
+        
+        (map-set proposals proposal-id (merge proposal {executed: true}))
+        (ok true)
+    )
+)
+
+(define-public (set-voting-period (new-period uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+        (var-set voting-period new-period)
+        (ok true)
+    )
+)
+
+(define-public (emergency-withdraw (amount uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+        (asserts! (<= amount (var-get treasury-balance)) ERR_INSUFFICIENT_BALANCE)
+        (try! (as-contract (stx-transfer? amount tx-sender CONTRACT_OWNER)))
+        (var-set treasury-balance (- (var-get treasury-balance) amount))
+        (ok true)
+    )
+)
+
+(define-read-only (get-proposal-status (proposal-id uint))
+    (ok (let ((proposal (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND)))
+        (if (get executed proposal)
+            "executed"
+            (if (> stacks-block-height (get end-block proposal))
+                (if (> (get votes-for proposal) (get votes-against proposal))
+                    "passed"
+                    "failed"
+                )
+                "active"
+            )
+        )
+    ))
+)
+
+(define-read-only (get-member-info (user principal))
+    (if (is-member user)
+        (some {
+            is-member: true,
+            voting-power: (get-member-voting-power user)
+        })
+        none
+    )
+)
+
+
+
+(define-map member-reputation principal uint)
+(define-map member-reputation-level principal (string-ascii 20))
+(define-map reputation-history principal (list 50 {action: (string-ascii 20), points: uint, block-height: uint}))
+
+(define-read-only (get-member-reputation (user principal))
+    (default-to u0 (map-get? member-reputation user))
+)
+
+(define-read-only (get-member-reputation-level (user principal))
+    (default-to "rookie" (map-get? member-reputation-level user))
+)
+
+(define-read-only (get-reputation-history (user principal))
+    (default-to (list) (map-get? reputation-history user))
+)
+
+(define-read-only (calculate-reputation-level (points uint))
+    (if (>= points REPUTATION_THRESHOLD_VETERAN)
+        "veteran"
+        (if (>= points REPUTATION_THRESHOLD_SENIOR)
+            "senior"
+            "rookie"
+        )
+    )
+)
+
+(define-read-only (can-create-special-proposal (user principal))
+    (let ((level (get-member-reputation-level user)))
+        (or (is-eq level "senior") (is-eq level "veteran"))
+    )
+)
+
+(define-private (update-reputation (user principal) (action (string-ascii 20)) (points uint))
+    (let (
+        (current-reputation (get-member-reputation user))
+        (new-reputation (+ current-reputation points))
+        (new-level (calculate-reputation-level new-reputation))
+        (current-history (get-reputation-history user))
+        (new-entry {action: action, points: points, block-height: stacks-block-height})
+    )
+        (map-set member-reputation user new-reputation)
+        (map-set member-reputation-level user new-level)
+        (map-set reputation-history user (unwrap-panic (as-max-len? (append current-history new-entry) u50)))
+        (ok true)
+    )
+)
+
+(define-private (award-reputation-for-proposal (user principal))
+    (update-reputation user "create-proposal" POINTS_CREATE_PROPOSAL)
+)
+
+(define-private (award-reputation-for-vote (user principal))
+    (update-reputation user "vote" POINTS_VOTE)
+)
+
+(define-private (award-reputation-for-contribution (user principal) (amount uint))
+    (let ((points (/ amount u1000000)))
+        (update-reputation user "contribute" points)
+    )
+)
+
+(define-public (create-proposal-with-reputation (title (string-ascii 100)) (description (string-ascii 500)) (amount uint) (recipient (optional principal)) (proposal-type (string-ascii 20)))
+    (match (create-proposal title description amount recipient proposal-type)
+        success (begin
+            (let ((rep-result (award-reputation-for-proposal tx-sender)))
+                (ok success)
+            )
+        )
+        error (err error)
+    )
+)
+
+(define-public (vote-with-reputation (proposal-id uint) (vote-for bool))
+    (let ((result (vote-on-proposal proposal-id vote-for)))
+        (if (is-ok result)
+            (begin
+                (unwrap-panic (award-reputation-for-vote tx-sender))
+                result
+            )
+            result
+        )
+    )
+)
+
+(define-public (contribute-with-reputation (amount uint))
+    (let ((result (contribute-to-treasury amount)))
+        (if (is-ok result)
+            (begin
+                (unwrap-panic (award-reputation-for-contribution tx-sender amount))
+                result
+            )
+            result
+        )
+    )
+)
+
+(define-read-only (get-member-full-profile (user principal))
+    (if (is-member user)
+        (some {
+            is-member: true,
+            voting-power: (get-member-voting-power user),
+            reputation: (get-member-reputation user),
+            reputation-level: (get-member-reputation-level user),
+            can-create-special-proposal: (can-create-special-proposal user)
+        })
+        none
+    )
+)
+
+
+
+(define-map events uint {
+    id: uint,
+    title: (string-ascii 100),
+    description: (string-ascii 300),
+    organizer: principal,
+    event-date: uint,
+    max-attendees: uint,
+    current-attendees: uint,
+    created-at: uint
+})
+
+(define-map event-rsvps {event-id: uint, attendee: principal} bool)
+(define-map member-events principal (list 20 uint))
+
+(define-read-only (get-event (event-id uint))
+    (map-get? events event-id)
+)
+
+(define-read-only (get-event-count)
+    (var-get event-counter)
+)
+
+(define-read-only (has-rsvp (event-id uint) (attendee principal))
+    (is-some (map-get? event-rsvps {event-id: event-id, attendee: attendee}))
+)
+
+(define-read-only (get-member-events (member principal))
+    (default-to (list) (map-get? member-events member))
+)
+
+(define-public (create-event (title (string-ascii 100)) (description (string-ascii 300)) (event-date uint) (max-attendees uint))
+    (let (
+        (event-id (+ (var-get event-counter) u1))
+        (organizer tx-sender)
+    )
+        (asserts! (is-member organizer) ERR_NOT_MEMBER)
+        (asserts! (> event-date stacks-block-height) ERR_EVENT_PASSED)
+        (asserts! (> max-attendees u0) ERR_INVALID_AMOUNT)
+        
+        (map-set events event-id {
+            id: event-id,
+            title: title,
+            description: description,
+            organizer: organizer,
+            event-date: event-date,
+            max-attendees: max-attendees,
+            current-attendees: u0,
+            created-at: stacks-block-height
+        })
+        
+        (var-set event-counter event-id)
+        (ok event-id)
+    )
+)
+
+(define-public (rsvp-event (event-id uint))
+    (let (
+        (event (unwrap! (map-get? events event-id) ERR_EVENT_NOT_FOUND))
+        (attendee tx-sender)
+    )
+        (asserts! (is-member attendee) ERR_NOT_MEMBER)
+        (asserts! (not (has-rsvp event-id attendee)) ERR_ALREADY_RSVP)
+        (asserts! (< (get current-attendees event) (get max-attendees event)) ERR_EVENT_FULL)
+        (asserts! (> (get event-date event) stacks-block-height) ERR_EVENT_PASSED)
+        
+        (map-set event-rsvps {event-id: event-id, attendee: attendee} true)
+        (map-set events event-id (merge event {current-attendees: (+ (get current-attendees event) u1)}))
+        
+        (let ((current-events (get-member-events attendee)))
+            (map-set member-events attendee (unwrap-panic (as-max-len? (append current-events event-id) u20)))
+        )
+        
+        (ok true)
+    )
+)
+
+(define-public (cancel-rsvp (event-id uint))
+    (let (
+        (event (unwrap! (map-get? events event-id) ERR_EVENT_NOT_FOUND))
+        (attendee tx-sender)
+    )
+        (asserts! (has-rsvp event-id attendee) ERR_NOT_RSVP)
+        (asserts! (> (get event-date event) stacks-block-height) ERR_EVENT_PASSED)
+        
+        (map-delete event-rsvps {event-id: event-id, attendee: attendee})
+        (map-set events event-id (merge event {current-attendees: (- (get current-attendees event) u1)}))
+        
+        (ok true)
+    )
+)
