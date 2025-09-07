@@ -20,6 +20,15 @@
 (define-constant ERR_NOT_RSVP (err u203))
 (define-constant ERR_EVENT_PASSED (err u204))
 
+(define-constant ERR_BADGE_EXISTS (err u300))
+(define-constant ERR_BADGE_NOT_FOUND (err u301))
+(define-constant ERR_CANNOT_AWARD_SELF (err u302))
+(define-constant ERR_ALREADY_HAS_BADGE (err u303))
+(define-constant ERR_INSUFFICIENT_REPUTATION (err u304))
+(define-constant BADGE_AWARD_THRESHOLD u50)
+
+(define-data-var badge-counter uint u0)
+
 (define-data-var event-counter uint u0)
 
 (define-data-var proposal-counter uint u0)
@@ -407,6 +416,83 @@
         (map-delete event-rsvps {event-id: event-id, attendee: attendee})
         (map-set events event-id (merge event {current-attendees: (- (get current-attendees event) u1)}))
         
+        (ok true)
+    )
+)
+
+
+(define-map skill-badges uint {
+    id: uint,
+    name: (string-ascii 50),
+    description: (string-ascii 200),
+    creator: principal,
+    created-at: uint
+})
+
+(define-map member-badges principal (list 10 uint))
+(define-map badge-holders uint (list 20 principal))
+
+(define-read-only (get-badge (badge-id uint))
+    (map-get? skill-badges badge-id)
+)
+
+(define-read-only (get-badge-count)
+    (var-get badge-counter)
+)
+
+(define-read-only (get-member-badges (member principal))
+    (default-to (list) (map-get? member-badges member))
+)
+
+(define-read-only (get-badge-holders (badge-id uint))
+    (default-to (list) (map-get? badge-holders badge-id))
+)
+
+(define-read-only (has-badge (member principal) (badge-id uint))
+    (is-some (index-of (get-member-badges member) badge-id))
+)
+
+(define-public (create-skill-badge (name (string-ascii 50)) (description (string-ascii 200)))
+    (let (
+        (badge-id (+ (var-get badge-counter) u1))
+        (creator tx-sender)
+    )
+        (asserts! (is-member creator) ERR_NOT_MEMBER)
+        (asserts! (>= (get-member-reputation creator) BADGE_AWARD_THRESHOLD) ERR_INSUFFICIENT_REPUTATION)
+        
+        (map-set skill-badges badge-id {
+            id: badge-id,
+            name: name,
+            description: description,
+            creator: creator,
+            created-at: stacks-block-height
+        })
+        
+        (var-set badge-counter badge-id)
+        (ok badge-id)
+    )
+)
+
+(define-public (award-badge (badge-id uint) (recipient principal))
+    (let (
+        (badge (unwrap! (map-get? skill-badges badge-id) ERR_BADGE_NOT_FOUND))
+        (awarder tx-sender)
+    )
+        (asserts! (is-member awarder) ERR_NOT_MEMBER)
+        (asserts! (is-member recipient) ERR_NOT_MEMBER)
+        (asserts! (not (is-eq awarder recipient)) ERR_CANNOT_AWARD_SELF)
+        (asserts! (not (has-badge recipient badge-id)) ERR_ALREADY_HAS_BADGE)
+        (asserts! (>= (get-member-reputation awarder) BADGE_AWARD_THRESHOLD) ERR_INSUFFICIENT_REPUTATION)
+        
+        (let (
+            (current-badges (get-member-badges recipient))
+            (current-holders (get-badge-holders badge-id))
+        )
+            (map-set member-badges recipient (unwrap-panic (as-max-len? (append current-badges badge-id) u10)))
+            (map-set badge-holders badge-id (unwrap-panic (as-max-len? (append current-holders recipient) u20)))
+        )
+        
+        (unwrap-panic (update-reputation recipient "earn-badge" u15))
         (ok true)
     )
 )
