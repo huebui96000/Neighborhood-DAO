@@ -27,6 +27,14 @@
 (define-constant ERR_INSUFFICIENT_REPUTATION (err u304))
 (define-constant BADGE_AWARD_THRESHOLD u50)
 
+(define-constant ERR_CHALLENGE_NOT_FOUND (err u400))
+(define-constant ERR_CHALLENGE_EXPIRED (err u401))
+(define-constant ERR_ALREADY_COMPLETED (err u402))
+(define-constant ERR_CHALLENGE_NOT_STARTED (err u403))
+(define-constant CHALLENGE_REPUTATION_REWARD u20)
+
+(define-data-var challenge-counter uint u0)
+
 (define-data-var badge-counter uint u0)
 
 (define-data-var event-counter uint u0)
@@ -493,6 +501,89 @@
         )
         
         (unwrap-panic (update-reputation recipient "earn-badge" u15))
+        (ok true)
+    )
+)
+
+(define-map challenges uint {
+    id: uint,
+    title: (string-ascii 80),
+    goal: (string-ascii 200),
+    creator: principal,
+    start-block: uint,
+    end-block: uint,
+    reward-points: uint,
+    completions: uint
+})
+
+(define-map challenge-completions {challenge-id: uint, member: principal} uint)
+(define-map member-challenges-completed principal uint)
+(define-map member-challenge-streak principal uint)
+
+(define-read-only (get-challenge (challenge-id uint))
+    (map-get? challenges challenge-id)
+)
+
+(define-read-only (get-challenge-count)
+    (var-get challenge-counter)
+)
+
+(define-read-only (has-completed-challenge (challenge-id uint) (member principal))
+    (is-some (map-get? challenge-completions {challenge-id: challenge-id, member: member}))
+)
+
+(define-read-only (get-member-completions (member principal))
+    (default-to u0 (map-get? member-challenges-completed member))
+)
+
+(define-read-only (get-member-streak (member principal))
+    (default-to u0 (map-get? member-challenge-streak member))
+)
+
+(define-public (create-challenge (title (string-ascii 80)) (goal (string-ascii 200)) (duration uint) (reward-points uint))
+    (let (
+        (challenge-id (+ (var-get challenge-counter) u1))
+        (creator tx-sender)
+        (start-block stacks-block-height)
+        (end-block (+ stacks-block-height duration))
+    )
+        (asserts! (is-member creator) ERR_NOT_MEMBER)
+        (asserts! (is-eq (get-member-reputation-level creator) "veteran") ERR_INSUFFICIENT_REPUTATION)
+        (asserts! (> duration u0) ERR_INVALID_AMOUNT)
+        
+        (map-set challenges challenge-id {
+            id: challenge-id,
+            title: title,
+            goal: goal,
+            creator: creator,
+            start-block: start-block,
+            end-block: end-block,
+            reward-points: reward-points,
+            completions: u0
+        })
+        
+        (var-set challenge-counter challenge-id)
+        (ok challenge-id)
+    )
+)
+
+(define-public (complete-challenge (challenge-id uint))
+    (let (
+        (challenge (unwrap! (map-get? challenges challenge-id) ERR_CHALLENGE_NOT_FOUND))
+        (member tx-sender)
+        (current-block stacks-block-height)
+    )
+        (asserts! (is-member member) ERR_NOT_MEMBER)
+        (asserts! (>= current-block (get start-block challenge)) ERR_CHALLENGE_NOT_STARTED)
+        (asserts! (<= current-block (get end-block challenge)) ERR_CHALLENGE_EXPIRED)
+        (asserts! (not (has-completed-challenge challenge-id member)) ERR_ALREADY_COMPLETED)
+        
+        (map-set challenge-completions {challenge-id: challenge-id, member: member} current-block)
+        (map-set challenges challenge-id (merge challenge {completions: (+ (get completions challenge) u1)}))
+        (map-set member-challenges-completed member (+ (get-member-completions member) u1))
+        (map-set member-challenge-streak member (+ (get-member-streak member) u1))
+        
+        (unwrap-panic (update-reputation member "challenge-complete" (get reward-points challenge)))
         (ok true)
     )
 )
